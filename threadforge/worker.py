@@ -3,10 +3,11 @@ import argparse
 import json
 import time
 import urllib.request
+import urllib.error
 
 
-def post(path, body):
-    request = urllib.request.Request("http://127.0.0.1:8765" + path,
+def post(path, body, url="http://127.0.0.1:8765"):
+    request = urllib.request.Request(url.rstrip("/") + path,
         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=5) as response:
         return json.load(response)
@@ -27,23 +28,41 @@ def execute(job):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", default="local-worker")
+    parser.add_argument("--url", default="http://127.0.0.1:8765")
     args = parser.parse_args()
-    worker_id = post("/workers", {"name": args.name})["id"]
-    print(f"worker {worker_id} registered", flush=True)
+    worker_id = None
+    delay = 0.5
     while True:
-        post(f"/workers/{worker_id}/heartbeat", {})
-        job = post(f"/workers/{worker_id}/lease", {})
-        if job:
-            try:
-                result, success = execute(job), True
-            except Exception as exc:
-                result, success = str(exc), False
-            try:
-                post(f"/jobs/{job['id']}/complete", {"worker_id": worker_id,
-                    "lease_token": job["lease_token"], "success": success, "result": result})
-            except Exception as exc:
-                print(f"completion rejected: {exc}", flush=True)
-        time.sleep(0.5)
+        try:
+            if worker_id is None:
+                worker_id = post("/workers", {"name": args.name}, args.url)["id"]
+                print(f"worker {worker_id} registered", flush=True)
+            post(f"/workers/{worker_id}/heartbeat", {}, args.url)
+            job = post(f"/workers/{worker_id}/lease", {}, args.url)
+            if job:
+                try:
+                    result, success = execute(job), True
+                except Exception as exc:
+                    result, success = str(exc), False
+                try:
+                    post(f"/jobs/{job['id']}/complete", {"worker_id": worker_id,
+                        "lease_token": job["lease_token"], "success": success, "result": result}, args.url)
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in (400, 404):
+                        raise
+                    print(f"completion rejected: {exc}", flush=True)
+            delay = 0.5
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                worker_id = None
+            else:
+                print(f"controller refused request: {exc}", flush=True)
+            delay = min(delay * 2, 5)
+        except (OSError, urllib.error.URLError) as exc:
+            print(f"controller unavailable: {exc}", flush=True)
+            worker_id = None
+            delay = min(delay * 2, 5)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":

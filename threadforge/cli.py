@@ -6,6 +6,7 @@ import urllib.request
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default="http://127.0.0.1:8765")
     sub = parser.add_subparsers(dest="command", required=True)
     submit = sub.add_parser("submit")
     submit.add_argument("--task", choices=["echo", "sleep"], required=True)
@@ -14,10 +15,13 @@ def main():
     submit.add_argument("--depends-on", action="append", default=[])
     submit.add_argument("--priority", type=int, default=0)
     sub.add_parser("list")
+    sub.add_parser("metrics")
+    cancel = sub.add_parser("cancel")
+    cancel.add_argument("id")
     status = sub.add_parser("status")
     status.add_argument("id")
     args = parser.parse_args()
-    url = "http://127.0.0.1:8765"
+    url = args.url.rstrip("/")
     if args.command == "submit":
         payload = {"text": args.text} if args.task == "echo" else {"seconds": args.seconds}
         request = urllib.request.Request(url + "/jobs", data=json.dumps({
@@ -25,7 +29,7 @@ def main():
             "priority": args.priority}).encode(), headers={"Content-Type": "application/json"})
     else:
         request = url + ("/jobs" if args.command == "list" else "/jobs/" + args.id)
-    with urllib.request.urlopen(request) as response:
+    with urllib.request.urlopen(request, timeout=5) as response:
         print(json.dumps(json.load(response), indent=2))
 
 
