@@ -109,3 +109,9 @@ server does not provide TLS or per-user authorization. The store persists a boun
 scheduling. Automatic retention policies, a transactional multi-controller PostgreSQL
 backend, and isolated execution of arbitrary workloads are future work. Task execution is **at least once** when failures
 lead to retries, not exactly once.
+
+The controller caps concurrent HTTP connections (64 by default) and applies a
+10-second socket inactivity timeout. Tune with `--max-connections` and
+`--socket-timeout`. Excess connections receive 503 and retry guidance. Place
+the controller behind an authenticated TLS reverse proxy with request deadlines
+and request-rate limits; socket inactivity timeouts are not total deadlines.

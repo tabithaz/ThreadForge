@@ -5,6 +5,7 @@ import hmac
 import os
 import json
 import sqlite3
+import threading
 from urllib.parse import urlsplit
 
 from .core import Scheduler, SubmissionConflictError
@@ -14,10 +15,41 @@ from .store import JobStore
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, scheduler, api_key=None):
+    def __init__(self, address, scheduler, api_key=None, max_connections=64, socket_timeout=10):
+        if not 1 <= max_connections <= 1024 or not 0 < socket_timeout <= 120:
+            raise ValueError("invalid connection limits")
+        self._slots = threading.BoundedSemaphore(max_connections)
+        self.socket_timeout = socket_timeout
         self.engine = scheduler
         self.api_key = api_key
         super().__init__(address, Handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(self.socket_timeout)
+        return connection, address
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\nRetry-After: 1\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -27,6 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -66,10 +99,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         engine = self.server.engine
         try:
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                return self.reply(400, {"error": "request requires one Content-Length and no transfer encoding"})
+            if self.headers.get_content_type() != "application/json":
+                return self.reply(415, {"error": "expected application/json"})
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 65536:
                 return self.reply(413, {"error": "body must be 1..65536 bytes"})
-            body = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                return self.reply(400, {"error": "incomplete body"})
+            body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError("expected JSON object")
             parts = urlsplit(self.path).path.strip("/").split("/")
@@ -91,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "not found"})
         except SubmissionConflictError as exc:
             self.reply(409, {"error": str(exc)})
-        except (ValueError, TypeError, UnicodeError) as exc:
+        except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
             self.reply(400, {"error": str(exc)})
         except KeyError:
             self.reply(404, {"error": "not found"})
@@ -120,12 +160,16 @@ def main():
     parser.add_argument("--memory", action="store_true", help="disable persistence")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--max-connections", type=int, default=64)
+    parser.add_argument("--socket-timeout", type=float, default=10)
     args = parser.parse_args()
     key = os.getenv("THREADFORGE_API_KEY")
+    if not 1 <= args.max_connections <= 1024 or not 0 < args.socket_timeout <= 120:
+        parser.error("invalid connection limits")
     if args.host not in {"127.0.0.1", "localhost"} and not key:
         parser.error("non-loopback binding requires THREADFORGE_API_KEY")
     scheduler = Scheduler(store=None if args.memory else JobStore(args.db))
-    with Server((args.host, args.port), scheduler, api_key=key) as server:
+    with Server((args.host, args.port), scheduler, api_key=key, max_connections=args.max_connections, socket_timeout=args.socket_timeout) as server:
         print(f"ThreadForge listening on http://{args.host}:{args.port}", flush=True)
         try:
             server.serve_forever()
