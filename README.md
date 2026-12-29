@@ -17,6 +17,8 @@ python -m threadforge.worker --name worker-1
 python -m threadforge.cli submit --task echo --text hello
 python -m threadforge.cli list
 python -m threadforge.cli metrics
+# Optional: control how many retries a failed job is allowed
+python -m threadforge.cli submit --task echo --text example --max-retries 0
 ```
 
 For a dependency chain, copy the first submission's job ID and pass
@@ -75,7 +77,7 @@ python -m unittest discover -s tests -v
 
 Coverage includes inherited priority, concurrent unique claims, expired lease
 fencing, transitive failure/cancellation, durable recovery, invalid input,
-storage rollback and a real local HTTP round trip.
+storage rollback, a real local HTTP round trip, and all documented CLI commands.
 
 ## Scope and limitations
 
