@@ -24,3 +24,50 @@ jobs:
         run: python -m compileall -q threadforge
       - name: Run tests
         run: python -m unittest discover -s tests -v
+  compose-smoke:
+    runs-on: ubuntu-latest
+    env:
+      THREADFORGE_API_KEY: ci-only-test-key
+    steps:
+      - uses: actions/checkout@v4
+      - name: Launch controller and two workers
+        run: docker compose up --build -d --scale worker=2 --wait
+      - name: Verify authenticated job execution and recovery
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, time, urllib.error, urllib.request
+          def request(path, body=None):
+              headers = {"X-API-Key": os.environ["THREADFORGE_API_KEY"]}
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request("http://127.0.0.1:8765" + path,
+                  data=None if body is None else json.dumps(body).encode(), headers=headers)
+              with urllib.request.urlopen(req, timeout=5) as response:
+                  return json.load(response)
+          jobs = [request("/jobs", {"task": "echo", "payload": {"text": str(i)}}) for i in range(4)]
+          for _ in range(60):
+              states = [request("/jobs/" + job["id"]) for job in jobs]
+              if all(job["state"] == "SUCCEEDED" for job in states):
+                  assert [job["result"] for job in states] == [str(i) for i in range(4)]
+                  break
+              time.sleep(1)
+          else:
+              raise AssertionError(states)
+          subprocess.run(["docker", "compose", "restart", "controller"], check=True)
+          for _ in range(30):
+              try:
+                  recovered = [request("/jobs/" + job["id"]) for job in jobs]
+                  assert [job["result"] for job in recovered] == [str(i) for i in range(4)]
+                  assert all(job["state"] == "SUCCEEDED" for job in recovered)
+                  break
+              except (OSError, urllib.error.URLError):
+                  time.sleep(1)
+          else:
+              raise AssertionError("controller failed to recover")
+          PY
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v

@@ -1,0 +1,24 @@
+services:
+  controller:
+    build: .
+    environment:
+      THREADFORGE_API_KEY: ${THREADFORGE_API_KEY:?Set THREADFORGE_API_KEY in your shell}
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - jobs:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  worker:
+    build: .
+    command: ["python", "-m", "threadforge.worker", "--url", "http://controller:8765"]
+    environment:
+      THREADFORGE_API_KEY: ${THREADFORGE_API_KEY:?Set THREADFORGE_API_KEY in your shell}
+    depends_on:
+      controller:
+        condition: service_healthy
+volumes:
+  jobs:

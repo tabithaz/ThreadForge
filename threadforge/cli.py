@@ -1,6 +1,7 @@
-"""Minimal ThreadForge CLI."""
+"""Command line client for the ThreadForge controller."""
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -9,7 +10,7 @@ from urllib.parse import quote
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:8765")
+    parser.add_argument("--url", default=os.getenv("THREADFORGE_URL", "http://127.0.0.1:8765"))
     sub = parser.add_subparsers(dest="command", required=True)
     submit = sub.add_parser("submit")
     submit.add_argument("--task", choices=["echo", "sleep"], required=True)
@@ -18,45 +19,51 @@ def main():
     submit.add_argument("--depends-on", action="append", default=[])
     submit.add_argument("--priority", type=int, default=0)
     submit.add_argument("--max-retries", type=int, default=2)
+    submit.add_argument("--idempotency-key")
     sub.add_parser("list")
     sub.add_parser("metrics")
-    cancel = sub.add_parser("cancel")
-    cancel.add_argument("id")
-    status = sub.add_parser("status")
-    status.add_argument("id")
+    for command in ("status", "cancel", "delete"):
+        sub.add_parser(command).add_argument("id")
     args = parser.parse_args()
     url = args.url.rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    if key := os.getenv("THREADFORGE_API_KEY"):
+        headers["X-API-Key"] = key
+    data = None
+    method = "GET"
     if args.command == "submit":
         payload = {"text": args.text} if args.task == "echo" else {"seconds": args.seconds}
-        request = urllib.request.Request(url + "/jobs", data=json.dumps({
-            "task": args.task, "payload": payload, "dependencies": args.depends_on,
-            "priority": args.priority, "max_retries": args.max_retries}).encode(),
-            headers={"Content-Type": "application/json"})
+        data = json.dumps({"task": args.task, "payload": payload, "dependencies": args.depends_on,
+                           "priority": args.priority, "max_retries": args.max_retries}).encode()
+        if args.idempotency_key:
+            headers["Idempotency-Key"] = args.idempotency_key
+        path, method = "/jobs", "POST"
     elif args.command == "list":
-        request = url + "/jobs"
+        path = "/jobs"
     elif args.command == "metrics":
-        request = url + "/metrics"
+        path = "/metrics"
     elif args.command == "cancel":
-        request = urllib.request.Request(
-            url + "/jobs/" + quote(args.id, safe="") + "/cancel",
-            data=b"{}", headers={"Content-Type": "application/json"})
+        path, method, data = "/jobs/" + quote(args.id, safe="") + "/cancel", "POST", b"{}"
+    elif args.command == "delete":
+        path, method = "/jobs/" + quote(args.id, safe=""), "DELETE"
     else:
-        request = url + "/jobs/" + quote(args.id, safe="")
+        path = "/jobs/" + quote(args.id, safe="")
     try:
+        request = urllib.request.Request(url + path, data=data, method=method, headers=headers)
         with urllib.request.urlopen(request, timeout=5) as response:
             print(json.dumps(json.load(response), indent=2))
-    except urllib.error.HTTPError as exc:
+    except urllib.error.HTTPError as error:
         try:
-            detail = json.load(exc).get("error", exc.reason)
+            detail = json.load(error).get("error", error.reason)
         except (ValueError, AttributeError, OSError):
-            detail = exc.reason
-        print(f"Controller returned HTTP {exc.code}: {detail}", file=sys.stderr)
+            detail = error.reason
+        print(f"Controller returned HTTP {error.code}: {detail}", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as exc:
-        print(f"Controller request failed: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as error:
+        print(f"Controller unavailable: {error}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

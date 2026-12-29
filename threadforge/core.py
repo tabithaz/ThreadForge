@@ -4,11 +4,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 import threading
+import re
 import time
 import uuid
 
 TERMINAL = {"SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"}
 UNSUCCESSFUL = {"FAILED", "BLOCKED", "CANCELLED"}
+
+
+class SubmissionConflictError(ValueError):
+    """An idempotency key already belongs to a different submission."""
 
 
 class Scheduler:
@@ -46,7 +51,7 @@ class Scheduler:
                     self.jobs = previous
                 raise
 
-    def submit(self, task, payload=None, dependencies=None, priority=0, max_retries=2):
+    def submit(self, task, payload=None, dependencies=None, priority=0, max_retries=2, submission_key=None):
         if task not in ("echo", "sleep"):
             raise ValueError("unsupported task")
         if not isinstance(payload, dict) or type(priority) is not int:
@@ -64,7 +69,18 @@ class Scheduler:
         if (not isinstance(dependencies, list) or not all(isinstance(d, str) for d in dependencies)
                 or len(set(dependencies)) != len(dependencies)):
             raise ValueError("dependencies must be unique job IDs")
+        if submission_key is not None and (not isinstance(submission_key, str) or
+                not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", submission_key)):
+            raise ValueError("invalid idempotency key")
         with self._mutation():
+            if submission_key is not None:
+                for existing in self.jobs.values():
+                    if existing.get("submission_key") == submission_key:
+                        if (existing["task"], existing["payload"], existing["dependencies"],
+                            existing["priority"], existing["max_retries"]) != (
+                                task, payload, dependencies, priority, max_retries):
+                            raise SubmissionConflictError("idempotency key belongs to a different submission")
+                        return self.snapshot(existing["id"])
             if len(self.jobs) >= self.max_jobs:
                 raise ValueError("job capacity reached")
             if any(d not in self.jobs for d in dependencies):
@@ -75,14 +91,15 @@ class Scheduler:
             self.jobs[job_id] = dict(id=job_id, task=task, payload=deepcopy(payload),
                 dependencies=list(dependencies), priority=priority, max_retries=max_retries,
                 attempts=0, state="QUEUED", result=None, worker_id=None,
-                lease_token=None, lease_until=None, created=len(self.jobs))
+                lease_token=None, lease_until=None, submission_key=submission_key,
+                created=max((j["created"] for j in self.jobs.values()), default=-1) + 1)
             self._block_descendants()
             return self.snapshot(job_id)
 
     def snapshot(self, job_id):
         with self.lock:
             job = self.jobs[job_id]
-            return deepcopy({k: v for k, v in job.items() if k not in ("lease_token", "lease_until", "created")})
+            return deepcopy({k: v for k, v in job.items() if k not in ("lease_token", "lease_until", "created", "submission_key")})
 
     def register(self, name):
         if not isinstance(name, str) or not name.strip() or len(name) > 100:
@@ -185,6 +202,19 @@ class Scheduler:
                     self._clear_lease(job)
                     self._block_descendants()
                 return self.snapshot(job_id)
+
+    def delete_terminal(self, job_id):
+        """Remove an explicitly selected terminal job only when no job depends on it."""
+        with self.lock:
+            self._expire()
+            with self._mutation():
+                job = self.jobs[job_id]
+                if job["state"] not in TERMINAL:
+                    raise SubmissionConflictError("only terminal jobs can be deleted")
+                if any(job_id in other["dependencies"] for other in self.jobs.values()):
+                    raise SubmissionConflictError("job is still referenced by a dependent job")
+                del self.jobs[job_id]
+                return {"deleted": job_id}
 
     def metrics(self):
         with self.lock:

@@ -1,14 +1,18 @@
 """Worker for built-in tasks; never executes submitted shell commands."""
 import argparse
 import json
+import os
 import time
 import urllib.request
 import urllib.error
 
 
 def post(path, body, url="http://127.0.0.1:8765"):
+    headers = {"Content-Type": "application/json"}
+    if key := os.getenv("THREADFORGE_API_KEY"):
+        headers["X-API-Key"] = key
     request = urllib.request.Request(url.rstrip("/") + path,
-        data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        data=json.dumps(body).encode(), headers=headers)
     with urllib.request.urlopen(request, timeout=5) as response:
         return json.load(response)
 

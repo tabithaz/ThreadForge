@@ -27,6 +27,24 @@ For a dependency chain, copy the first submission's job ID and pass
 throwaway demo; `--port` on the controller and `--url` on clients support
 alternate local ports.
 
+## Container demo
+
+```sh
+export THREADFORGE_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+docker compose up --build -d --scale worker=2
+python -m threadforge.cli submit --task echo --text hello --idempotency-key demo-1
+python -m threadforge.cli list
+python -m threadforge.cli metrics
+```
+
+The controller is published on local loopback and stores jobs in a named volume.
+Keep the API key in your environment (never in Git). Using the same idempotency
+key and submission parameters returns the original job, including after
+restart; different parameters cause HTTP 409. Terminal jobs without dependents
+can be removed with `python -m threadforge.cli delete JOB_ID`. Deletion also
+removes the job's idempotency record, allowing the key to be reused.
+Use `--max-retries N` to configure the submission's retry budget.
+
 ## Design
 
 ```text
@@ -58,9 +76,10 @@ alternate local ports.
 
 | Method and path | Purpose |
 |---|---|
-| POST /jobs | Submit task, payload, dependencies, priority, max_retries |
+| POST /jobs | Submit task, payload, dependencies, priority, max_retries; optional Idempotency-Key header |
 | GET /jobs | List jobs |
 | GET /jobs/{id} | Inspect job state and result |
+| DELETE /jobs/{id} | Delete an unreferenced terminal job |
 | POST /jobs/{id}/cancel | Cancel a nonterminal job |
 | POST /workers | Register name |
 | POST /workers/{id}/heartbeat | Refresh liveness |
@@ -81,11 +100,12 @@ storage rollback, a real local HTTP round trip, and all documented CLI commands.
 
 ## Scope and limitations
 
-A single loopback-only controller owns the SQLite database; do not run two
-controllers against the same file or expose this unauthenticated prototype on
-an untrusted network. The store persists a bounded full job-state snapshot
+A single controller owns the SQLite database; do not run two controllers against
+the same file. By default the controller binds loopback; a non-loopback bind
+requires an explicit API key. When configured, all API operations except health
+require the key. Use a trusted network or TLS reverse proxy: the built-in HTTP
+server does not provide TLS or per-user authorization. The store persists a bounded full job-state snapshot
 (maximum 10,000 jobs) for demonstration, not high-throughput production
-scheduling. Terminal job retention/compaction, authentication, a transactional
-multi-controller PostgreSQL backend, and isolated execution of arbitrary
-workloads are future work. Task execution is **at least once** when failures
+scheduling. Automatic retention policies, a transactional multi-controller PostgreSQL
+backend, and isolated execution of arbitrary workloads are future work. Task execution is **at least once** when failures
 lead to retries, not exactly once.
